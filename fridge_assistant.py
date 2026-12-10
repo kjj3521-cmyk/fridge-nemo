@@ -11,13 +11,13 @@ from google.genai import types
 import streamlit as st
 import streamlit.components.v1 as components
 
-# 1. API 키 및 GitHub 영구 저장소 설정
+# 1. API 키 및 GitHub 영구 저장소 설정 (Secrets 전용)
 API_KEY = st.secrets.get("GEMINI_API_KEY", "")
 GITHUB_TOKEN = st.secrets.get("GITHUB_TOKEN", "")
 GITHUB_REPO = "kjj3521-cmyk/fridge-nemo"
 DB_FILE = "fridge_db.json"
 
-client = genai.Client(api_key=API_KEY)
+client = genai.Client(api_key=API_KEY) if API_KEY else None
 
 
 # 자연스러운 한국어 여성 신경망 TTS (ko-KR-SunHiNeural)
@@ -88,7 +88,6 @@ def _github_api_request(method: str, payload: dict = None):
 
 
 def load_db():
-  # 1순위: GitHub 저장소에서 최신 데이터 불러오기
   if GITHUB_TOKEN:
     res = _github_api_request("GET")
     if res and "content" in res:
@@ -99,7 +98,6 @@ def load_db():
         json.dump(data, f, ensure_ascii=False, indent=2)
       return data
 
-  # 2순위: 로컬 캐시 또는 초기 기본 데이터 생성
   if not os.path.exists(DB_FILE):
     default_data = {
         "seasonings": [
@@ -126,7 +124,6 @@ def save_db(data):
   with open(DB_FILE, "w", encoding="utf-8") as f:
     f.write(json_str)
 
-  # GitHub 저장소에 영구 커밋 (노트북을 꺼도 데이터 영구 보존)
   if GITHUB_TOKEN:
     sha = st.session_state.get("_gh_db_sha")
     if not sha:
@@ -200,10 +197,21 @@ def close_inventory_hud() -> str:
   return "냉장고 현황 창을 닫았습니다."
 
 
-# 4. Gemini 처리 함수
+# 4. Gemini 처리 함수 (안정적인 모델명 및 명확한 오류 진단 포함)
 def process_nimo_request(
     user_text: str = None, audio_b64: str = None, mime_type: str = "audio/mp4"
 ):
+  if not client:
+    err = (
+        "⚠️ **GEMINI_API_KEY**가 설정되지 않았습니다. Streamlit Cloud의 Settings ->"
+        " Secrets에 새 API 키를 입력해 주세요."
+    )
+    return (
+        "(설정 오류)",
+        err,
+        generate_natural_mp3_b64("제미나이 API 키가 설정되지 않았어요."),
+    )
+
   current_db = load_db()
   clean_mime = mime_type.split(";")[0].strip() if mime_type else "audio/mp4"
 
@@ -212,7 +220,7 @@ def process_nimo_request(
     audio_bytes = base64.b64decode(audio_b64)
     try:
       stt_res = client.models.generate_content(
-          model="gemini-3.5-flash-lite",
+          model="gemini-2.5-flash",
           contents=[
               types.Part.from_bytes(data=audio_bytes, mime_type=clean_mime),
               (
@@ -224,11 +232,16 @@ def process_nimo_request(
       )
       heard_transcript = (stt_res.text or "").strip()
     except Exception as e:
-      err = f"음성 인식 중 오류가 발생했어요: {str(e)}"
+      err = (
+          f"⚠️ **음성 인식 API 오류:** `{str(e)}`\n\n(API 키가 만료되었거나 차단되었을 수 있습니다. Google AI"
+          " Studio에서 새 키를 발급받아 Streamlit Secrets에 업데이트해 주세요.)"
+      )
       return (
           "(음성 인식 오류)",
           err,
-          generate_natural_mp3_b64("음성 인식 중 오류가 발생했어요."),
+          generate_natural_mp3_b64(
+              "음성 인식 중 오류가 발생했어요. API 키를 확인해 주세요."
+          ),
       )
 
     if not heard_transcript or heard_transcript == "NONE":
@@ -273,7 +286,7 @@ def process_nimo_request(
 
   try:
     response = client.models.generate_content(
-        model="gemini-3.5-flash",
+        model="gemini-2.5-flash",
         contents=f"{history_context}\n사용자 질문: {heard_transcript}",
         config=types.GenerateContentConfig(
             system_instruction=system_instruction,
@@ -287,21 +300,12 @@ def process_nimo_request(
             temperature=0.4,
         ),
     )
-  except Exception:
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=f"{history_context}\n사용자 질문: {heard_transcript}",
-        config=types.GenerateContentConfig(
-            system_instruction=system_instruction,
-            tools=[
-                add_or_update_ingredient,
-                remove_ingredient,
-                modify_seasonings,
-                open_inventory_hud,
-                close_inventory_hud,
-            ],
-            temperature=0.4,
-        ),
+  except Exception as e:
+    err = f"⚠️ **AI 응답 오류:** `{str(e)}`"
+    return (
+        heard_transcript,
+        err,
+        generate_natural_mp3_b64("답변을 생성하는 중 오류가 발생했어요."),
     )
 
   raw_text = (response.text or "").strip()
@@ -585,7 +589,7 @@ if prompt := st.chat_input(
     st.session_state.last_audio_b64 = mp3_reply
     st.rerun()
 
-# 7. 상단 고정 3D 회전 AI 코어 레이더 + 고감도 호출어 엔진
+# 7. 상단 고정 3D 회전 AI 코어 레이더 + Streamlit Cloud 호환 음성 엔진
 cockpit_hud_html = f"""
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700;900&family=Noto+Sans+KR:wght@400;700&display=swap');
@@ -774,7 +778,15 @@ body {{
 </div>
 
 <script>
-const pWin = window.parent;
+// Streamlit Cloud의 이중 Iframe 구조에서도 안전하게 동일 출처 부모 창만 참조
+function getAppWin() {{
+    try {{
+        if (window.parent && window.parent.document) return window.parent;
+    }} catch (e) {{}}
+    return window;
+}}
+
+const pWin = getAppWin();
 const pDoc = pWin.document;
 const WAKE_WORDS = ["니모", "네모", "이모", "리모", "미모", "니뭐", "니 모", "네 모", "이 모", "임오", "기모", "nemo", "nimo"];
 const AK_B64 = "{AK_AUDIO_B64}";
@@ -874,8 +886,18 @@ function stopWakeWatcherOnly() {{
     }}
 }}
 
+function releaseMicStream() {{
+    if (pWin._sharedStream) {{
+        try {{
+            pWin._sharedStream.getTracks().forEach(t => t.stop());
+        }} catch(e) {{}}
+        pWin._sharedStream = null;
+    }}
+}}
+
 pWin._nimoBusy = false;
 stopWakeWatcherOnly();
+releaseMicStream();
 
 const pendingAudio = "{st.session_state.last_audio_b64}";
 if (pendingAudio && pendingAudio.length > 0) {{
@@ -903,13 +925,16 @@ function submitAudioToChat(blob) {{
         const payload = "__AUDIO__:" + mime + ":" + b64;
         const chatInput = pDoc.querySelector('textarea[data-testid="stChatInputTextArea"]');
         if (chatInput) {{
-            const setter = Object.getOwnPropertyDescriptor(pWin.HTMLTextAreaElement.prototype, "value").set;
-            setter.call(chatInput, payload);
+            const nativeSetter = Object.getOwnPropertyDescriptor(pWin.HTMLTextAreaElement.prototype, "value").set;
+            nativeSetter.call(chatInput, payload);
             chatInput.dispatchEvent(new Event('input', {{ bubbles: true }}));
             setTimeout(() => {{
                 const btn = pDoc.querySelector('button[data-testid="stChatInputSubmitButton"]');
                 if (btn) btn.click();
-            }}, 80);
+            }}, 100);
+        }} else {{
+            updateUI('wake_wait', "❌ 채팅 입력창 연결 실패 - 새로고침 후 다시 시도해 주세요.");
+            pWin._nimoBusy = false;
         }}
     }};
     reader.readAsDataURL(blob);
@@ -918,14 +943,15 @@ function submitAudioToChat(blob) {{
 async function recordUserCommand() {{
     if (!isNimoOn()) setNimoOn(true);
     pWin._nimoBusy = true;
+    stopWakeWatcherOnly();
     updateUI('recording');
 
     try {{
-        stopWakeWatcherOnly();
-        if (!pWin._sharedStream || !pWin._sharedStream.active) {{
-            pWin._sharedStream = await navigator.mediaDevices.getUserMedia({{ audio: true }});
-        }}
-        const stream = pWin._sharedStream;
+        // 호출어 감지 종료 직후 마이크 스트림 새로 획득
+        releaseMicStream();
+        const stream = await navigator.mediaDevices.getUserMedia({{ audio: true }});
+        pWin._sharedStream = stream;
+
         const AudioContext = pWin.AudioContext || pWin.webkitAudioContext;
         const audioCtx = new AudioContext();
         const source = audioCtx.createMediaStreamSource(stream);
@@ -938,9 +964,11 @@ async function recordUserCommand() {{
         recorder.ondataavailable = e => {{ if (e.data.size > 0) chunks.push(e.data); }};
         recorder.onstop = () => {{
             audioCtx.close();
+            // 녹음 종료 즉시 마이크 점유 해제 (다음 호출어 감지를 위해 필수)
+            releaseMicStream();
             const blob = new Blob(chunks, {{ type: recorder.mimeType }});
-            if (blob.size > 1500) {{
-                updateUI('recording', "⏳ <b>레시피 및 냉장고 데이터 분석 중...</b>");
+            if (blob.size > 1200) {{
+                updateUI('recording', "⏳ <b>니모가 음성을 분석하고 있습니다...</b>");
                 submitAudioToChat(blob);
             }} else {{
                 pWin._nimoBusy = false;
@@ -968,7 +996,7 @@ async function recordUserCommand() {{
             const vol = Math.round(sum / dataArray.length);
             currentAmp = Math.max(currentAmp, vol * 0.8);
 
-            if (vol > 10) {{
+            if (vol > 9) {{
                 hasSpoken = true;
                 silenceStart = null;
             }} else if (hasSpoken) {{
@@ -984,6 +1012,7 @@ async function recordUserCommand() {{
         }}, 100);
 
     }} catch (err) {{
+        releaseMicStream();
         pWin._nimoBusy = false;
         updateUI('off', "❌ 마이크 권한 필요: Safari 주소창 'AA' -> 웹사이트 설정 -> 마이크 '허용'");
     }}
@@ -1004,6 +1033,9 @@ function manualWakeTrigger() {{
 
 function startWakeWordWatcher() {{
     if (!isNimoOn() || pWin._nimoBusy) return;
+
+    // iOS Safari에서는 getUserMedia 점유를 풀어야 SpeechRecognition이 작동함
+    releaseMicStream();
 
     const SpeechRecognition = pWin.SpeechRecognition || pWin.webkitSpeechRecognition;
     if (!SpeechRecognition) {{
@@ -1053,7 +1085,16 @@ function startWakeWordWatcher() {{
 
     rec.onerror = (e) => {{
         pWin._wakeRec = null;
-        if (isNimoOn() && !pWin._nimoBusy && e.error !== 'not-allowed') {{
+        const heardEl = document.getElementById('heardText');
+        if (e.error === 'not-allowed') {{
+            setNimoOn(false);
+            updateUI('off', "❌ 마이크 권한이 차단됨: Safari 'AA' -> 웹사이트 설정 -> 마이크 '허용'");
+            return;
+        }}
+        if (heardEl && e.error !== 'no-speech' && e.error !== 'aborted') {{
+            heardEl.innerText = "ERR: " + e.error;
+        }}
+        if (isNimoOn() && !pWin._nimoBusy) {{
             setTimeout(() => startWakeWordWatcher(), 350);
         }}
     }};
@@ -1064,14 +1105,10 @@ function startWakeWordWatcher() {{
     }}
 }}
 
-async function toggleNimo() {{
+function toggleNimo() {{
     if (!isNimoOn()) {{
         setNimoOn(true);
-        try {{
-            if (!pWin._sharedStream || !pWin._sharedStream.active) {{
-                pWin._sharedStream = await navigator.mediaDevices.getUserMedia({{ audio: true }});
-            }}
-        }} catch (e) {{}}
+        // 사용자 터치 시점에 오디오 잠금 해제 및 "악!" 재생 후 호출어 감시 시작
         playMp3B64(AK_B64, () => {{
             startWakeWordWatcher();
         }}, 1.0);
@@ -1079,10 +1116,7 @@ async function toggleNimo() {{
         setNimoOn(false);
         pWin._nimoBusy = false;
         stopWakeWatcherOnly();
-        if (pWin._sharedStream) {{
-            pWin._sharedStream.getTracks().forEach(t => t.stop());
-            pWin._sharedStream = null;
-        }}
+        releaseMicStream();
         updateUI('off', "니모가 대기 상태로 전환되었습니다.");
     }}
 }}
