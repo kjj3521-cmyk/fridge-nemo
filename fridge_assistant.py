@@ -3,14 +3,18 @@ import base64
 import datetime
 import json
 import os
+import urllib.error
+import urllib.request
 import edge_tts
 from google import genai
 from google.genai import types
 import streamlit as st
 import streamlit.components.v1 as components
 
-# 1. API 키 설정 (Streamlit Cloud Secrets 우선 사용, 로컬 실행 시 기본값 사용)
-API_KEY = st.secrets.get("GEMINI_API_KEY", "여기에_제미나이_API_키를_입력하세요")
+# 1. API 키 및 GitHub 영구 저장소 설정
+API_KEY = st.secrets.get("GEMINI_API_KEY", "")
+GITHUB_TOKEN = st.secrets.get("GITHUB_TOKEN", "")
+GITHUB_REPO = "kjj3521-cmyk/fridge-nemo"
 DB_FILE = "fridge_db.json"
 
 client = genai.Client(api_key=API_KEY)
@@ -58,14 +62,44 @@ def generate_natural_mp3_b64(
     return ""
 
 
-# 호출어("니모") 응답용: 또렷하고 기합 찬 한국어 여성 성우(SunHi) "악!" 생성
 AK_AUDIO_B64 = generate_natural_mp3_b64(
     "악!", voice="ko-KR-SunHiNeural", rate="+15%", pitch="+12Hz"
 )
 
 
-# 2. 냉장고 데이터 로드 및 저장 함수
+# 2. GitHub 영구 동기화 기반 냉장고 데이터 로드 및 저장 함수
+def _github_api_request(method: str, payload: dict = None):
+  if not GITHUB_TOKEN:
+    return None
+  url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{DB_FILE}"
+  headers = {
+      "Authorization": f"Bearer {GITHUB_TOKEN}",
+      "Accept": "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "Content-Type": "application/json",
+  }
+  data = json.dumps(payload).encode("utf-8") if payload else None
+  req = urllib.request.Request(url, data=data, headers=headers, method=method)
+  try:
+    with urllib.request.urlopen(req, timeout=8) as resp:
+      return json.loads(resp.read().decode("utf-8"))
+  except Exception:
+    return None
+
+
 def load_db():
+  # 1순위: GitHub 저장소에서 최신 데이터 불러오기
+  if GITHUB_TOKEN:
+    res = _github_api_request("GET")
+    if res and "content" in res:
+      st.session_state._gh_db_sha = res["sha"]
+      decoded = base64.b64decode(res["content"]).decode("utf-8")
+      data = json.loads(decoded)
+      with open(DB_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+      return data
+
+  # 2순위: 로컬 캐시 또는 초기 기본 데이터 생성
   if not os.path.exists(DB_FILE):
     default_data = {
         "seasonings": [
@@ -88,8 +122,31 @@ def load_db():
 
 
 def save_db(data):
+  json_str = json.dumps(data, ensure_ascii=False, indent=2)
   with open(DB_FILE, "w", encoding="utf-8") as f:
-    json.dump(data, f, ensure_ascii=False, indent=2)
+    f.write(json_str)
+
+  # GitHub 저장소에 영구 커밋 (노트북을 꺼도 데이터 영구 보존)
+  if GITHUB_TOKEN:
+    sha = st.session_state.get("_gh_db_sha")
+    if not sha:
+      existing = _github_api_request("GET")
+      if existing and "sha" in existing:
+        sha = existing["sha"]
+
+    payload = {
+        "message": (
+            "Update fridge inventory"
+            f" ({datetime.datetime.now().strftime('%Y-%m-%d %H:%M')})"
+        ),
+        "content": base64.b64encode(json_str.encode("utf-8")).decode("utf-8"),
+    }
+    if sha:
+      payload["sha"] = sha
+
+    res = _github_api_request("PUT", payload)
+    if res and "content" in res:
+      st.session_state._gh_db_sha = res["content"]["sha"]
 
 
 # 3. AI가 호출할 도구(Function Calling) 정의
@@ -132,13 +189,13 @@ def modify_seasonings(
 
 
 def open_inventory_hud(target: str = "all") -> str:
-  """사용자가 냉장고에 있는 식재료나 기본 조미료 목록을 보여달라고 요청할 때 화면에 팝업 창을 띄웁니다. target은 'all', 'ingredients', 'seasonings' 중 하나입니다."""
+  """사용자가 냉장고에 있는 식재료나 기본 조미료 목록을 보여달라고 요청할 때 화면에 팝업 창을 띄웁니다."""
   st.session_state.show_hud_modal = True
   return "냉장고 식재료와 조미료 현황 창을 화면에 띄웠습니다."
 
 
 def close_inventory_hud() -> str:
-  """열려 있는 냉장고 재료 및 조미료 팝업 창을 닫습니다. 사용자가 '창 닫아줘', '닫아', '치워줘', '그만 보여줘'라고 할 때 호출합니다."""
+  """열려 있는 냉장고 재료 및 조미료 팝업 창을 닫습니다."""
   st.session_state.show_hud_modal = False
   return "냉장고 현황 창을 닫았습니다."
 
@@ -193,7 +250,6 @@ def process_nimo_request(
     [말투 및 성격 규칙 - 매우 중요]:
     - 군대 용어나 해병대 말투('악!', '필승', '~습니따', '보급창고', '전개', '철수' 등)는 절대 사용하지 마세요!
     - 다정하고 프로페셔널한 일반 셰프(요리사)처럼 자연스럽고 부드러운 해요체로 대답하세요.
-    - 예: "지금 냉장고에 있는 삼겹살과 김치로 맛있는 김치찌개나 삼겹살 김치볶음을 만드실 수 있어요!", "네, 계란 10개를 냉장고 목록에 추가해 두었습니다."
 
     [기능 규칙]:
     1. 사용자의 질문 의도에 정확히 대답하세요.
@@ -202,10 +258,8 @@ def process_nimo_request(
     4. 사용자가 "창 닫아줘", "닫아", "치워줘", "화면 꺼줘", "이제 됐어" 등 창을 닫으라는 요청을 하면 반드시 `close_inventory_hud` 도구를 호출해 창을 닫으세요!
     5. [출력 형식 규칙]:
        반드시 답변을 두 부분으로 나누어 작성하고, 중간에 구분자 `|||TTS|||` 를 넣으세요.
-       - **`|||TTS|||` 앞부분 (화면 출력용):**
-         요리사답게 자세하고 친절하게 작성하세요. 메뉴 추천 시에는 각 요리의 특징, 필요한 재료, 부족한 재료를 안내하고, 레시피를 물어보면 재료 계량, 손질법, 불 조절과 조리 순서, 맛있게 만드는 셰프의 팁까지 알기 쉽게 정리해 주세요.
-       - **`|||TTS|||` 뒷부분 (음성 출력용):**
-         여성 성우의 목소리로 자연스럽게 읽어줄 부분이므로 **줄바꿈이나 특수기호 없이, 구어체로 자연스럽게 이어지는 1~2문장**으로 요약하세요. 중간에 불필요한 마침표를 남발하지 말고 한 호흡에 부드럽게 읽히도록 써주세요.
+       - **`|||TTS|||` 앞부분 (화면 출력용):** 요리사답게 자세하고 친절하게 작성하세요.
+       - **`|||TTS|||` 뒷부분 (음성 출력용):** 여성 성우의 목소리로 자연스럽게 읽어줄 부분이므로 **줄바꿈이나 특수기호 없이, 구어체로 자연스럽게 이어지는 1~2문장**으로 요약하세요.
     """
 
   history_context = ""
@@ -686,9 +740,9 @@ body {{
     <div class="sys-stats">
         <div class="sys-title">NEMO // CHEF HUD</div>
         <div class="stat-row">
-            <span>FEMALE AI</span>
+            <span>CLOUD SYNC</span>
             <div class="mini-bar"><div class="mini-fill-cyan"></div></div>
-            <span style="color:#00f3ff;">SUNHI</span>
+            <span style="color:#00f3ff;">GIT-DB</span>
         </div>
         <div class="stat-row">
             <span>WAKE RADAR</span>
@@ -722,7 +776,6 @@ body {{
 <script>
 const pWin = window.parent;
 const pDoc = pWin.document;
-// 한국어 음성 인식에서 '니모'가 오인식될 수 있는 모든 유사 발음 포함
 const WAKE_WORDS = ["니모", "네모", "이모", "리모", "미모", "니뭐", "니 모", "네 모", "이 모", "임오", "기모", "nemo", "nimo"];
 const AK_B64 = "{AK_AUDIO_B64}";
 
@@ -835,7 +888,6 @@ if (pendingAudio && pendingAudio.length > 0) {{
     setTimeout(() => startWakeWordWatcher(), 300);
 }}
 
-// Safari에서 백그라운드 음성인식이 멈출 경우 2초마다 즉시 복구하는 감시기
 if (pWin._nimoWatchdog) clearInterval(pWin._nimoWatchdog);
 pWin._nimoWatchdog = setInterval(() => {{
     if (isNimoOn() && !pWin._nimoBusy && !pWin._wakeRec) {{
@@ -1020,7 +1072,6 @@ async function toggleNimo() {{
                 pWin._sharedStream = await navigator.mediaDevices.getUserMedia({{ audio: true }});
             }}
         }} catch (e) {{}}
-        // 사용자 터치 제스처 시점에 오디오 객체 잠금 해제 및 "악!" 재생
         playMp3B64(AK_B64, () => {{
             startWakeWordWatcher();
         }}, 1.0);
